@@ -14,4 +14,12 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`、`reconcile`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+撤补联动纠偏的确定性端到端核验：
+
+```sh
+PYTHONPATH=src python3 -m truckpart_rank_norm.cli reconcile --scenario mixed
+# 三档范围：local -> TARGETED_SHARD；mixed -> DEPOT_REBUILD；wide -> FULL_REBASE
+# 输出 JSON 中 success=true 即三端榜单吻合、审计哈希链有效、时长/内存红线通过
+```

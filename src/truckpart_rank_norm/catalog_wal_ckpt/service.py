@@ -8,9 +8,10 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from truckpart_rank_norm.rank_weight_accum.contracts import WeightStateSnapshot
+from truckpart_rank_norm.rank_weight_accum.service import RankWeightAccumService
 from truckpart_rank_norm.spare_norm_reducer.contracts import DepotStatShard, NormStatsSnapshot
 from truckpart_rank_norm.spare_norm_reducer.service import SpareNormReducerService
 from truckpart_rank_norm.stock_skew_fence.service import StockSkewFenceService
@@ -111,7 +112,53 @@ class CatalogWalCkptService:
                 idem_key TEXT PRIMARY KEY, operation TEXT NOT NULL,
                 payload_hash TEXT NOT NULL, response_json TEXT NOT NULL, created_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS audit_events (
+                audit_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                ts REAL NOT NULL,
+                stage TEXT NOT NULL,
+                action TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                depot_ids_json TEXT NOT NULL DEFAULT '[]',
+                idem_key TEXT NOT NULL DEFAULT '',
+                prev_digest TEXT NOT NULL DEFAULT '',
+                event_digest TEXT NOT NULL DEFAULT '',
+                input_digest TEXT NOT NULL DEFAULT '',
+                output_digest TEXT NOT NULL DEFAULT '',
+                before_digest TEXT NOT NULL DEFAULT '',
+                after_digest TEXT NOT NULL DEFAULT '',
+                detail_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE IF NOT EXISTS alert_events (
+                alert_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                ts REAL NOT NULL,
+                severity TEXT NOT NULL,
+                code TEXT NOT NULL,
+                depot_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                evidence_ref TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'OPEN'
+            );
+            CREATE TABLE IF NOT EXISTS reconcile_runs (
+                run_id TEXT PRIMARY KEY,
+                scenario_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                ts REAL NOT NULL,
+                report_json TEXT NOT NULL,
+                report_digest TEXT NOT NULL,
+                idem_key TEXT NOT NULL DEFAULT ''
+            );
             """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_run ON audit_events(run_id, seq)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alerts_run ON alert_events(run_id, ts)"
         )
 
     def journal_mode(self) -> str:
@@ -170,6 +217,16 @@ class CatalogWalCkptService:
         sql = "SELECT shard_id, depot_id, norm_version, status FROM depot_shards"
         rows = self._conn.execute(f"{sql} ORDER BY shard_id ASC").fetchall() if status is None else self._conn.execute(f"{sql} WHERE status = ? ORDER BY shard_id ASC", (status,)).fetchall()
         return tuple((str(r["shard_id"]), str(r["depot_id"]), int(r["norm_version"]), str(r["status"])) for r in rows)
+
+    def list_shard_snapshots(self, status: str | None = None) -> tuple[DepotStatShard, ...]:
+        """Parse persisted shard JSON into DepotStatShard snapshots for reproducibility checks."""
+        if status is None:
+            rows = self._conn.execute("SELECT shard_json FROM depot_shards ORDER BY shard_id ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT shard_json FROM depot_shards WHERE status = ? ORDER BY shard_id ASC", (status,)
+            ).fetchall()
+        return tuple(_shard_from_json(str(r["shard_json"])) for r in rows)
 
     def lookup_commit_idempotency(
         self, idempotency_key: str, payload_hash: str
@@ -373,6 +430,312 @@ class CatalogWalCkptService:
         if str(row["operation"]) != operation or str(row["payload_hash"]) != payload_hash:
             raise IdempotencyConflictError(idem_key)
         return str(row["response_json"])
+
+    # ------------------------------------------------------------------
+    # Reconciliation evidence: append-only audit chain, alerts, run reports
+    # ------------------------------------------------------------------
+
+    def append_audit_event(
+        self,
+        *,
+        audit_id: str,
+        run_id: str,
+        seq: int,
+        stage: str,
+        action: str,
+        scope: str = "",
+        depot_ids: Sequence[str] = (),
+        idem_key: str = "",
+        prev_digest: str = "",
+        event_digest: str = "",
+        input_digest: str = "",
+        output_digest: str = "",
+        before_digest: str = "",
+        after_digest: str = "",
+        detail: Mapping[str, Any] | None = None,
+        ts: float | None = None,
+    ) -> None:
+        """Append one tamper-linked audit evidence record (idempotent by audit_id)."""
+        now = time.time() if ts is None else float(ts)
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO audit_events (
+                audit_id, run_id, seq, ts, stage, action, scope, depot_ids_json, idem_key,
+                prev_digest, event_digest, input_digest, output_digest, before_digest, after_digest,
+                detail_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit_id, run_id, int(seq), now, stage, action, scope,
+                json.dumps(sorted(depot_ids), sort_keys=True, separators=(",", ":")),
+                idem_key, prev_digest, event_digest, input_digest, output_digest,
+                before_digest, after_digest,
+                json.dumps(detail or {}, sort_keys=True, separators=(",", ":"), default=str),
+            ),
+        )
+
+    def list_audit_events(self, run_id: str | None = None) -> tuple[dict[str, Any], ...]:
+        """Return audit evidence rows ordered by run sequence for reproducibility."""
+        if run_id is None:
+            rows = self._conn.execute("SELECT * FROM audit_events ORDER BY run_id ASC, seq ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_events WHERE run_id = ? ORDER BY seq ASC", (run_id,)
+            ).fetchall()
+        return tuple(
+            {
+                "audit_id": str(r["audit_id"]),
+                "run_id": str(r["run_id"]),
+                "seq": int(r["seq"]),
+                "ts": float(r["ts"]),
+                "stage": str(r["stage"]),
+                "action": str(r["action"]),
+                "scope": str(r["scope"]),
+                "depot_ids": json.loads(str(r["depot_ids_json"])),
+                "idem_key": str(r["idem_key"]),
+                "prev_digest": str(r["prev_digest"]),
+                "event_digest": str(r["event_digest"]),
+                "input_digest": str(r["input_digest"]),
+                "output_digest": str(r["output_digest"]),
+                "before_digest": str(r["before_digest"]),
+                "after_digest": str(r["after_digest"]),
+                "detail": json.loads(str(r["detail_json"])),
+            }
+            for r in rows
+        )
+
+    def append_alert(
+        self,
+        *,
+        alert_id: str,
+        run_id: str,
+        severity: str,
+        code: str,
+        title: str,
+        message: str = "",
+        depot_id: str = "",
+        metrics: Mapping[str, Any] | None = None,
+        evidence_ref: str = "",
+        status: str = "OPEN",
+        ts: float | None = None,
+    ) -> None:
+        """Persist a downstream warning/alert linked to a reconciliation run."""
+        now = time.time() if ts is None else float(ts)
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO alert_events (
+                alert_id, run_id, ts, severity, code, depot_id, title, message,
+                metrics_json, evidence_ref, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                alert_id, run_id, now, severity, code, depot_id, title, message,
+                json.dumps(metrics or {}, sort_keys=True, separators=(",", ":"), default=str),
+                evidence_ref, status,
+            ),
+        )
+
+    def list_alerts(self, run_id: str | None = None) -> tuple[dict[str, Any], ...]:
+        if run_id is None:
+            rows = self._conn.execute("SELECT * FROM alert_events ORDER BY ts ASC, alert_id ASC").fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM alert_events WHERE run_id = ? ORDER BY ts ASC, alert_id ASC", (run_id,)
+            ).fetchall()
+        return tuple(
+            {
+                "alert_id": str(r["alert_id"]),
+                "run_id": str(r["run_id"]),
+                "ts": float(r["ts"]),
+                "severity": str(r["severity"]),
+                "code": str(r["code"]),
+                "depot_id": str(r["depot_id"]),
+                "title": str(r["title"]),
+                "message": str(r["message"]),
+                "metrics": json.loads(str(r["metrics_json"])),
+                "evidence_ref": str(r["evidence_ref"]),
+                "status": str(r["status"]),
+            }
+            for r in rows
+        )
+
+    def save_reconcile_run(
+        self,
+        *,
+        run_id: str,
+        scenario_id: str,
+        scope: str,
+        report_json: str,
+        report_digest: str,
+        idem_key: str = "",
+        ts: float | None = None,
+    ) -> None:
+        """Persist the adjudicated reconciliation report as immutable run evidence."""
+        now = time.time() if ts is None else float(ts)
+        self._conn.execute(
+            """
+            INSERT INTO reconcile_runs (run_id, scenario_id, scope, ts, report_json, report_digest, idem_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                scenario_id=excluded.scenario_id, scope=excluded.scope, ts=excluded.ts,
+                report_json=excluded.report_json, report_digest=excluded.report_digest,
+                idem_key=excluded.idem_key
+            """,
+            (run_id, scenario_id, scope, now, report_json, report_digest, idem_key),
+        )
+
+    def get_reconcile_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM reconcile_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        return {
+            "run_id": str(row["run_id"]),
+            "scenario_id": str(row["scenario_id"]),
+            "scope": str(row["scope"]),
+            "ts": float(row["ts"]),
+            "report": json.loads(str(row["report_json"])),
+            "report_digest": str(row["report_digest"]),
+            "idem_key": str(row["idem_key"]),
+        }
+
+    def list_reconcile_runs(self) -> tuple[dict[str, Any], ...]:
+        rows = self._conn.execute("SELECT run_id, scenario_id, scope, ts, report_digest FROM reconcile_runs ORDER BY ts ASC").fetchall()
+        return tuple(
+            {
+                "run_id": str(r["run_id"]),
+                "scenario_id": str(r["scenario_id"]),
+                "scope": str(r["scope"]),
+                "ts": float(r["ts"]),
+                "report_digest": str(r["report_digest"]),
+            }
+            for r in rows
+        )
+
+    def publish_reconciled_checkpoint(
+        self,
+        *,
+        expected_lock_rev: int,
+        idempotency_key: str,
+        stats_snapshot: NormStatsSnapshot,
+        weight_snapshot: WeightStateSnapshot,
+        shards: Sequence[DepotStatShard],
+        run_id: str,
+        scope: str,
+        note: str,
+        fence: StockSkewFenceService | None = None,
+    ) -> LedgerCommitResult:
+        """Publish the adjudicated canonical re-baseline with self-consistent digests.
+
+        Unlike :meth:`commit_batch_update`, every persisted digest is recomputed for the
+        newly allocated norm_version so the audit ledger can be reproduced exactly. All
+        incident-era APPLIED shards not carried by the canonical set are marked
+        ``SUPERSEDED`` so the registered shard set matches the re-baseline.
+        """
+        payload_obj = {
+            "kind": "reconcile_publish",
+            "run_id": run_id,
+            "scope": scope,
+            "expected_lock_rev": expected_lock_rev,
+            "stats": dataclasses.asdict(stats_snapshot),
+            "weights": dataclasses.asdict(weight_snapshot),
+            "shards": [dataclasses.asdict(s) for s in sorted(shards, key=lambda s: s.shard_id)],
+            "note": note,
+        }
+        payload_hash = hashlib.sha256(
+            json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cached = self._check_idempotency(idempotency_key, "reconcile_publish", payload_hash)
+            if cached is not None:
+                data = json.loads(cached)
+                row = self._conn.execute("SELECT * FROM norm_rules WHERE norm_version = ?", (int(data["norm_version"]),)).fetchone()
+                self._conn.execute("COMMIT")
+                return LedgerCommitResult(
+                    self._row_to_rule(row), int(data["new_lock_rev"]), True,
+                    tuple(data["committed_shard_ids"]),
+                )
+
+            meta = self._conn.execute("SELECT * FROM ledger_meta WHERE id = 1").fetchone()
+            if meta is None:
+                raise LedgerError("ledger has not been bootstrapped")
+            actual_rev, active_ver, latest_seq = int(meta["current_lock_rev"]), int(meta["active_norm_version"]), int(meta["latest_version_seq"])
+            if actual_rev != expected_lock_rev:
+                raise OptimisticLockConflict(expected_lock_rev, actual_rev)
+            if stats_snapshot.norm_version != active_ver or weight_snapshot.norm_version != active_ver:
+                raise LedgerError(
+                    f"stale base version for reconcile publish: stats={stats_snapshot.norm_version}, "
+                    f"weights={weight_snapshot.norm_version}, active={active_ver}"
+                )
+
+            new_version, new_lock_rev, now = latest_seq + 1, actual_rev + 1, time.time()
+
+            s_new = dataclasses.replace(
+                stats_snapshot,
+                norm_version=new_version,
+                snapshot_digest=SpareNormReducerService._digest_state(
+                    new_version, stats_snapshot.valid_count, stats_snapshot.anchor,
+                    stats_snapshot.sum_delta, stats_snapshot.sum_sq_delta,
+                ),
+            )
+            w_new = dataclasses.replace(
+                weight_snapshot,
+                norm_version=new_version,
+                state_digest=RankWeightAccumService._digest_weights(
+                    new_version, weight_snapshot.step_index, weight_snapshot.weights
+                ),
+            )
+
+            canonical_ids: list[str] = []
+            stamped_shards: list[DepotStatShard] = []
+            for shard in sorted(shards, key=lambda s: s.shard_id):
+                s_stamped = dataclasses.replace(
+                    shard,
+                    norm_version=new_version,
+                    shard_digest=SpareNormReducerService._digest_state(
+                        new_version, shard.valid_count, shard.anchor,
+                        shard.sum_delta, shard.sum_sq_delta,
+                    ),
+                )
+                stamped_shards.append(s_stamped)
+                canonical_ids.append(s_stamped.shard_id)
+
+            self._conn.execute("UPDATE norm_rules SET active = 0 WHERE active = 1")
+            self._conn.execute(
+                "INSERT INTO norm_rules (norm_version, lock_rev, active, is_rolled_back, stats_json, weights_json, created_at, note) VALUES (?, ?, 1, 0, ?, ?, ?, ?)",
+                (new_version, new_lock_rev, _to_json(s_new), _to_json(w_new), now, note),
+            )
+            for s_stamped in stamped_shards:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO depot_shards (shard_id, depot_id, norm_version, status, shard_json, updated_at) VALUES (?, ?, ?, 'APPLIED', ?, ?)",
+                    (s_stamped.shard_id, s_stamped.depot_id, new_version, _to_json(s_stamped), now),
+                )
+            placeholders = ",".join("?" for _ in canonical_ids)
+            self._conn.execute(
+                f"UPDATE depot_shards SET status = 'SUPERSEDED', updated_at = ? "
+                f"WHERE status = 'APPLIED' AND shard_id NOT IN ({placeholders})",
+                (now, *canonical_ids),
+            )
+            self._conn.execute(
+                "UPDATE ledger_meta SET current_lock_rev = ?, active_norm_version = ?, latest_version_seq = ? WHERE id = 1",
+                (new_lock_rev, new_version, new_version),
+            )
+            resp_json = json.dumps(
+                {"norm_version": new_version, "new_lock_rev": new_lock_rev, "committed_shard_ids": canonical_ids},
+                sort_keys=True,
+            )
+            self._store_idempotency(idempotency_key, "reconcile_publish", payload_hash, resp_json, now)
+            row = self._conn.execute("SELECT * FROM norm_rules WHERE norm_version = ?", (new_version,)).fetchone()
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        if fence is not None:
+            retired = [r.norm_version for r in self.list_rule_versions() if r.norm_version != new_version]
+            fence.synchronize_version(new_version, retired)
+        return LedgerCommitResult(self._row_to_rule(row), new_lock_rev, False, tuple(canonical_ids))
 
     def _store_idempotency(self, idem_key: str, operation: str, payload_hash: str, response_json: str, created_at: float) -> None:
         self._conn.execute("INSERT INTO idempotency_keys (idem_key, operation, payload_hash, response_json, created_at) VALUES (?, ?, ?, ?, ?)", (idem_key, operation, payload_hash, response_json, created_at))

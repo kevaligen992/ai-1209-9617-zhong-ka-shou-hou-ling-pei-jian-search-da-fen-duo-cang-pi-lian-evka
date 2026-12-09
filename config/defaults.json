@@ -16,5 +16,18 @@
   "base_learning_rate": 0.05,
   "lr_decay_rate": 0.02,
   "parity_tolerance": 1e-11,
-  "default_cutoff_ts": 1760000000
+  "default_cutoff_ts": 1760000000,
+  "reconcile_local_depot_limit": 2,
+  "reconcile_wide_depot_limit": 4,
+  "reconcile_targeted_weight_drift": 0.05,
+  "reconcile_targeted_score_drift": 0.12,
+  "reconcile_depot_weight_drift": 0.12,
+  "reconcile_depot_score_drift": 0.3,
+  "reconcile_full_weight_drift": 0.15,
+  "reconcile_full_score_drift": 0.5,
+  "reconcile_parity_tolerance": 1e-9,
+  "reconcile_max_duration_ms": 8000.0,
+  "reconcile_max_peak_bytes": 268435456,
+  "reconcile_estimated_ms_per_record": 0.45,
+  "reconcile_estimated_bytes_per_record": 4096
 }

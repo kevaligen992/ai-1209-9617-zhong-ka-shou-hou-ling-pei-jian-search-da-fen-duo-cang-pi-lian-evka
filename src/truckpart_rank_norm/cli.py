@@ -10,8 +10,15 @@ import tempfile
 from pathlib import Path
 from typing import Sequence
 
-from truckpart_rank_norm.coordinator import RankNormCoordinator
+from truckpart_rank_norm.coordinator import RankNormCoordinator, load_defaults
 from truckpart_rank_norm.http_api import make_http_server
+from truckpart_rank_norm.reconciliation import (
+    RECON_DEPOT_POOL,
+    ReconcileConfig,
+    ReconciliationService,
+    build_incident_scenario,
+)
+from truckpart_rank_norm.reconciliation.service import DEFAULT_SEED
 
 
 def run_demo(db_path: str = ":memory:") -> dict[str, object]:
@@ -89,6 +96,39 @@ def run_fault_replay() -> dict[str, object]:
             coord.close()
 
 
+def _core_per_depot_for_items(items: int) -> int:
+    """Map the --items scale to a per-depot core group size rounded to query groups of four."""
+    total = max(16, int(items))
+    per_depot = (total // len(RECON_DEPOT_POOL)) // 4 * 4
+    return max(4, per_depot)
+
+
+def run_reconcile(
+    db_path: str = ":memory:",
+    scenario: str = "mixed",
+    items: int = 72,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, object]:
+    """Run the deterministic shard withdraw/backfill reconciliation linkage end to end."""
+    coord = RankNormCoordinator(db_path=db_path)
+    try:
+        config = ReconcileConfig.from_mapping(load_defaults())
+        service = ReconciliationService(coord, config)
+        bundle = build_incident_scenario(
+            coord,
+            variant=scenario,
+            seed=int(seed),
+            core_per_depot=_core_per_depot_for_items(items),
+        )
+        report = service.reconcile(bundle, f"{config.reconcile_run_prefix}-{bundle.scenario_id}")
+        payload = dataclasses.asdict(report)
+        payload["command"] = "reconcile"
+        payload["db_path"] = db_path
+        return payload
+    finally:
+        coord.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="truckpart-rank-norm",
@@ -99,6 +139,22 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p = sub.add_parser("bench", help="Run parity and O(N) memory benchmark")
     bench_p.add_argument("--items", type=int, default=400, help="Number of synthetic impressions")
     sub.add_parser("fault-replay", help="Replay numerical, concurrency, and rollback edge faults")
+    reconcile_p = sub.add_parser(
+        "reconcile",
+        aliases=["reconciliation", "correction"],
+        help="Adjudicate correction scope and link shard withdraw/backfill to leaderboard, alerts, and audit",
+    )
+    reconcile_p.add_argument(
+        "--scenario", choices=("local", "mixed", "wide"), default="mixed",
+        help="Incident blast radius: local (1 depot), mixed (3 depots, default), wide (6 depots)",
+    )
+    reconcile_p.add_argument("--items", type=int, default=72, help="Approximate core impression scale")
+    reconcile_p.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic scenario seed")
+    reconcile_p.add_argument(
+        "--db-path",
+        default=os.environ.get("TRUCKPART_DB_PATH", ":memory:"),
+        help="SQLite ledger file path for audit evidence persistence",
+    )
     serve_p = sub.add_parser("serve", help="Start standard-library HTTP server")
     serve_p.add_argument("--host", default="0.0.0.0", help="Bind host address")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -123,6 +179,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = run_fault_replay()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload.get("all_fault_checks_passed") else 1
+    if args.command in {"reconcile", "reconciliation", "correction"}:
+        payload = run_reconcile(
+            db_path=args.db_path, scenario=args.scenario, items=args.items, seed=args.seed
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload.get("success") else 1
     if args.command == "serve":
         coord = RankNormCoordinator(db_path=args.db_path)
         server = make_http_server(args.host, args.port, coord)

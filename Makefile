@@ -1,4 +1,4 @@
-.PHONY: test demo bench fault-replay serve clean
+.PHONY: test demo bench fault-replay reconcile serve clean
 
 PYTHONPATH := src
 
@@ -13,6 +13,15 @@ bench:
 
 fault-replay:
 	PYTHONPATH=$(PYTHONPATH) python3 -m truckpart_rank_norm.cli fault-replay
+
+reconcile:
+	PYTHONPATH=$(PYTHONPATH) python3 -m truckpart_rank_norm.cli reconcile --scenario mixed
+
+reconcile-all:
+	@for v in local mixed wide; do \
+		PYTHONPATH=$(PYTHONPATH) python3 -m truckpart_rank_norm.cli reconcile --scenario $$v > /tmp/reconcile_$$v.json || exit 1; \
+		python3 -c "import json;d=json.load(open('/tmp/reconcile_$$v.json'));print('$$v:',d['decision']['scope'],'success=',d['success'])"; \
+	done
 
 serve:
 	PYTHONPATH=$(PYTHONPATH) python3 -m truckpart_rank_norm.cli serve --host 0.0.0.0 --port 8000

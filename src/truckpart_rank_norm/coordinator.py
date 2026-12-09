@@ -30,6 +30,11 @@ from truckpart_rank_norm.stock_skew_fence import (
     StaleVersionError,
     StockSkewFenceService,
 )
+from truckpart_rank_norm.reconciliation import (
+    ReconcileConfig,
+    ReconciliationService,
+    build_incident_scenario,
+)
 
 
 def load_defaults(config_path: str | Path | None = None) -> dict[str, Any]:
@@ -164,6 +169,34 @@ class RankNormCoordinator:
 
     def rollback_version(self, target_version: int, expected_lock_rev: int, idempotency_key: str) -> RollbackResult:
         return self.ledger.rollback_to_version(target_version, expected_lock_rev, idempotency_key, self.fence)
+
+    def reconciliation_service(self, config: ReconcileConfig | None = None) -> ReconciliationService:
+        """Return the shared reconciliation engine bound to this coordinator."""
+        cfg = config or ReconcileConfig.from_mapping(load_defaults())
+        existing = getattr(self, "_reconciliation_service", None)
+        if existing is None or existing.config != cfg:
+            existing = ReconciliationService(self, cfg)
+            self._reconciliation_service = existing
+        return existing
+
+    def run_incident_reconciliation(
+        self,
+        scenario: str = "mixed",
+        seed: int = 20261209,
+        items: int = 72,
+        run_id: str | None = None,
+        config: ReconcileConfig | None = None,
+    ):
+        """Build the deterministic withdraw/backfill incident and run full reconciliation."""
+        cfg = config or ReconcileConfig.from_mapping(load_defaults())
+        service = self.reconciliation_service(cfg)
+        depot_count = 6
+        core_per_depot = max(4, ((max(16, int(items)) // depot_count) // 4) * 4)
+        bundle = build_incident_scenario(
+            self, variant=scenario, seed=int(seed), core_per_depot=core_per_depot
+        )
+        rid = run_id or f"{cfg.reconcile_run_prefix}-{bundle.scenario_id}"
+        return service.reconcile(bundle, rid)
 
     def ledger_state(self) -> dict[str, Any]:
         """Inspect active rule, version history, fenced versions, and shard statuses."""

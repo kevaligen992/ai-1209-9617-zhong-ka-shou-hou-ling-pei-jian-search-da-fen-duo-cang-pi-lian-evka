@@ -37,7 +37,16 @@
 - `python3 -m truckpart_rank_norm.cli demo`：运行多仓摄取、掩码、分片归约、权重更新、SQLite WAL 提交及回滚演示，输出 JSON 报告。
 - `python3 -m truckpart_rank_norm.cli bench --items N`：构造 `N` 条多仓曝光数据，执行等价性检验与 `tracemalloc` 内存线性度探针，输出 JSON 指标。
 - `python3 -m truckpart_rank_norm.cli fault-replay`：复现未来时间窗越界、大基数偏置、补位污染、并发乐观锁冲突、幂等重复提交、分片撤回及规则回滚拦截等故障场景。
+- `python3 -m truckpart_rank_norm.cli reconcile [--scenario local|mixed|wide] [--items N] [--seed S] [--db-path PATH]`（别名 `reconciliation`/`correction`）：复现“延迟曝光分片撤回 + 乱序补传点击批 + 小步修正批”事故，执行波及仓数裁定、协同撤补纠偏、三端榜单比对、预警与哈希审计留证，并计量校核时长/峰值内存红线；全部收敛且红线通过时退出码 `0`，否则 `1`。
 - `python3 -m truckpart_rank_norm.cli serve --host 0.0.0.0 --port 8000`：启动标准库 `ThreadingHTTPServer`。
+
+### 2.1 纠偏范围裁定档位 (`ScopeDecision.scope`)
+
+- `TARGETED_SHARD`（仓片级定点纠偏）：受扰仓数 ≤ `reconcile_local_depot_limit`（默认 2），且权重/单槽分差位于定点容差内、台账摘要可复现；仅对受扰仓片执行撤回与补传归并，一次性收敛。
+- `DEPOT_REBUILD`（波及仓整仓重核）：受扰仓数 ≤ `reconcile_wide_depot_limit`（默认 4）且漂移处于整仓区间；对波及仓按权威修正日志整仓重建规范分片，未波及仓复用账本已验证分片。
+- `FULL_REBASE`（全盘历史重核基准复位）：受扰仓数超过整仓阈值，或权重/分差越过 `reconcile_full_*` 红线，或审计台账不可复现；按权威日志全量规范重算统计/权重/榜单并发布新检查点，旧版本与旧分片隔离留证。
+
+裁定结论、权衡理由、升级轨迹（`escalation_history`）、重放记录数与成本估算均写入 `ScopeDecision` 与审计链。
 
 ## 3. HTTP API 端点规范
 
@@ -48,4 +57,16 @@
 - `POST /api/v1/ledger/rollback`：回滚至历史 `target_version`，隔离陈旧分片与累积缓存。
 - `GET /api/v1/ledger/state`：查询当前活跃规则版本、`lock_rev` 与已登记分片。
 - `GET /api/v1/probe/parity`：执行即席多模式一致性校验证明并返回误差摘要。
+- `POST /api/v1/reconcile/incident`：在当前协调器上构造确定性撤补事故（body：`{"scenario":"local|mixed|wide","items":72,"seed":20261209,"run_id"?}`），执行完整裁定与联动纠偏，返回 `ReconciliationReport` 全量 JSON。
+- `GET /api/v1/reconcile/runs`：列出已持久化的纠偏运行证据（`run_id`/`scenario_id`/`scope`/`report_digest`）。
+- `GET /api/v1/reconcile/audit?run_id=`：按序号返回哈希链审计事件（缺省返回全部）。
+- `GET /api/v1/reconcile/alerts?run_id=`：返回联动预警记录（`SHARD_WITHDRAWN`、`OUT_OF_ORDER_BACKFILL`、`SMALL_STEP_PATCH_CONSOLIDATED`、`RANK_WEIGHT_DRIFT`、`LEADERBOARD_RANK_DRIFT`、`AUDIT_LEDGER_UNREPRODUCIBLE`、`SCOPE_*`、`REDLINE_BREACH` 等）。
+- `GET /api/v1/reconcile/leaderboard?run_id=`：返回该次运行的三端榜单（漂移在线 / 历史重核基准 / 纠偏后）与逐行 `online_rank`、`canonical_score`、`reconciled_score`。
 - 未知路径统一返回 `404` JSON 错误体 `{"error": "not_found", "path": ...}`。
+
+### 3.1 纠偏报告关键不变量
+
+- `leaderboard.reconciled_digest == leaderboard.canonical_digest`、`max_reconciled_score_diff <= reconcile_parity_tolerance`、`reconciled_rank_inversions == 0` 时，`convergence_passed` 与 `multi_end_consistent` 为 `true`。
+- `audit_chain_valid` 由 SQLite 中 `audit_events` 行重算 `prev_digest → event_digest` 哈希链得到；每次运行的完整报告以 `report_digest` 存入 `reconcile_runs`，相同 `run_id` 重放返回 `replayed=true` 且不重复写审计/预警。
+- `redlines` 记录校核窗口实测 `duration_ms` 与 `peak_bytes`（`tracemalloc`），并与 `reconcile_max_duration_ms`（默认 8000）、`reconcile_max_peak_bytes`（默认 256 MiB）比较；越线时 `redlines_passed=false`、`success=false` 并产生 `REDLINE_BREACH` 严重预警，但纠偏仍完成且收敛。
+- 纠偏发布后，规范分片（`recon-baseline-<v>-<depot>`）为 `APPLIED`，被撤回分片为 `RETRACTED`，事故期旧分片标记为 `SUPERSEDED`；新规则版本的 `snapshot_digest`/`state_digest`/`shard_digest` 按新版本重算，台账可精确复现。

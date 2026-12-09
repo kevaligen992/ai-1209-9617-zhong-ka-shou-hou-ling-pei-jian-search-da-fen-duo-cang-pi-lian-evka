@@ -15,6 +15,7 @@ from truckpart_rank_norm.catalog_wal_ckpt import (
 )
 from truckpart_rank_norm.coordinator import RankNormCoordinator
 from truckpart_rank_norm.depot_sku_ingest import FutureWindowLeakError, IngestValidationError
+from truckpart_rank_norm.reconciliation import ReconcileError
 from truckpart_rank_norm.stock_skew_fence import StaleVersionError
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -25,6 +26,11 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/batches/score", "description": "Score and normalize depot batch"},
     {"method": "POST", "path": "/api/v1/ledger/commit", "description": "Commit batch stats and weights with lock"},
     {"method": "POST", "path": "/api/v1/ledger/rollback", "description": "Roll back active norm rule version"},
+    {"method": "POST", "path": "/api/v1/reconcile/incident", "description": "Run deterministic withdraw/backfill incident adjudication and linked correction"},
+    {"method": "GET", "path": "/api/v1/reconcile/runs", "description": "List persisted reconciliation run evidence"},
+    {"method": "GET", "path": "/api/v1/reconcile/audit", "description": "List hash-chained audit events (optional run_id)"},
+    {"method": "GET", "path": "/api/v1/reconcile/alerts", "description": "List downstream alerts (optional run_id)"},
+    {"method": "GET", "path": "/api/v1/reconcile/leaderboard", "description": "Fetch the reconciled triple-end leaderboard for a run"},
 )
 
 
@@ -74,10 +80,31 @@ class RankNormHttpRouter:
             res = self.coordinator.probe.verify_execution_parity(synth)
             return 200, dataclasses.asdict(res)
 
+        if verb == "GET" and path == "/api/v1/reconcile/runs":
+            return 200, {"runs": list(self.coordinator.ledger.list_reconcile_runs())}
+
+        if verb == "GET" and path == "/api/v1/reconcile/audit":
+            run_id = query.get("run_id", [None])[0]
+            return 200, {"run_id": run_id, "audit_events": list(self.coordinator.ledger.list_audit_events(run_id))}
+
+        if verb == "GET" and path == "/api/v1/reconcile/alerts":
+            run_id = query.get("run_id", [None])[0]
+            return 200, {"run_id": run_id, "alerts": list(self.coordinator.ledger.list_alerts(run_id))}
+
+        if verb == "GET" and path == "/api/v1/reconcile/leaderboard":
+            run_id = query.get("run_id", [""])[0]
+            if not run_id:
+                return 400, {"error": "missing_run_id", "detail": "run_id query parameter is required"}
+            run = self.coordinator.ledger.get_reconcile_run(run_id)
+            if run is None:
+                return 404, {"error": "run_not_found", "run_id": run_id}
+            return 200, {"run_id": run_id, "scope": run["scope"], "leaderboard": run["report"]["leaderboard"]}
+
         if verb == "POST" and path in {
             "/api/v1/batches/score",
             "/api/v1/ledger/commit",
             "/api/v1/ledger/rollback",
+            "/api/v1/reconcile/incident",
         }:
             try:
                 payload = json.loads(body_bytes.decode("utf-8") or "{}")
@@ -133,9 +160,22 @@ class RankNormHttpRouter:
                     "fenced_shard_ids": list(rb.fenced_shard_ids),
                     "replayed": rb.replayed,
                 }
+
+            if path == "/api/v1/reconcile/incident":
+                variant = str(payload.get("scenario", "mixed"))
+                if variant not in ("local", "mixed", "wide"):
+                    return 400, {"error": "invalid_scenario", "detail": variant}
+                seed = int(payload.get("seed", 20261209))
+                items = int(payload.get("items", 72))
+                run_id = payload.get("run_id")
+                run_id = str(run_id) if run_id else None
+                report = self.coordinator.run_incident_reconciliation(
+                    scenario=variant, seed=seed, items=items, run_id=run_id
+                )
+                return 200, dataclasses.asdict(report)
         except (OptimisticLockConflict, IdempotencyConflictError) as exc:
             return 409, {"error": type(exc).__name__, "detail": str(exc)}
-        except (FutureWindowLeakError, StaleVersionError, IngestValidationError, LedgerError) as exc:
+        except (FutureWindowLeakError, StaleVersionError, IngestValidationError, LedgerError, ReconcileError) as exc:
             return 422, {"error": type(exc).__name__, "detail": str(exc)}
         except (KeyError, TypeError, ValueError) as exc:
             return 400, {"error": "bad_request", "detail": str(exc)}
